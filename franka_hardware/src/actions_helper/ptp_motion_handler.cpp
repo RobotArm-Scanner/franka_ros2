@@ -26,6 +26,7 @@ PTPMotionHandler::~PTPMotionHandler() {
 auto PTPMotionHandler::startNewPTPMotion(
     const std::shared_ptr<franka::Robot>& robot,
     const std::shared_ptr<const franka_msgs::action::PTPMotion::Goal>& goal) -> CommandResult {
+  running_ = true;
   CommandResult command_result = CommandResult{
       .motion_id = "", .result = std::make_shared<franka_msgs::action::PTPMotion::Result>()};
 
@@ -39,6 +40,11 @@ auto PTPMotionHandler::startNewPTPMotion(
     const auto& configuration_result =
         franka::AsyncPositionControlHandler::configure(robot, configuration);
     if (configuration_result.error_message.has_value()) {
+      try {
+        robot->stop();
+      } catch (const std::exception&) {
+      }
+      franka_hardware_robot_->stopRobot();
       command_result.result->target_status.status = franka_msgs::msg::TargetStatus::ABORTED;
       command_result.result->error_message = configuration_result.error_message.value();
 
@@ -102,6 +108,7 @@ auto PTPMotionHandler::executeMotion(const std::vector<double>& goal_joint_confi
         auto command_result = handler_ptr->setJointPositionTarget(target);
 
         if (!command_result.was_successful && command_result.error_message.has_value()) {
+          handler_ptr->stopControl();
           franka::AsyncPositionControlHandler::TargetFeedback feedback{};
           feedback.status = franka::TargetStatus::kAborted;
           feedback.error_message = command_result.error_message;
@@ -119,6 +126,7 @@ auto PTPMotionHandler::executeMotion(const std::vector<double>& goal_joint_confi
             last_feedback_ = target_feedback;
 
             if (last_feedback_.error_message.has_value()) {
+              handler_ptr->stopControl();
               return last_feedback_;
             }
 
