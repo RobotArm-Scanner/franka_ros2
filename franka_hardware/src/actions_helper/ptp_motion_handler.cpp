@@ -14,7 +14,35 @@
 
 #include "franka_hardware/actions_helper/ptp_motion_handler.hpp"
 
+#include <chrono>
+#include <cmath>
+
 namespace franka_hardware {
+
+namespace {
+constexpr double kMeasuredTargetReachedVelocityThreshold = 0.01;  // [rad/s]
+constexpr auto kMeasuredHoldRewritePeriod = std::chrono::milliseconds(20);
+constexpr auto kMeasuredHoldTimeout = std::chrono::seconds(8);
+
+auto measuredPositionError(
+    const franka::RobotState& robot_state,
+    const franka::AsyncPositionControlHandler::JointPositionTarget& target) -> double {
+  double error_squared = 0.0;
+  for (size_t i = 0; i < target.joint_positions.size(); ++i) {
+    const auto error = robot_state.q[i] - target.joint_positions[i];
+    error_squared += error * error;
+  }
+  return std::sqrt(error_squared);
+}
+
+auto measuredVelocityNorm(const franka::RobotState& robot_state) -> double {
+  double velocity_squared = 0.0;
+  for (const auto velocity : robot_state.dq) {
+    velocity_squared += velocity * velocity;
+  }
+  return std::sqrt(velocity_squared);
+}
+}  // namespace
 
 PTPMotionHandler::PTPMotionHandler(const std::shared_ptr<Robot>& robot)
     : franka_hardware_robot_(robot) {}
@@ -53,7 +81,8 @@ auto PTPMotionHandler::startNewPTPMotion(
     position_control_handler_ = configuration_result.handler;
   }
 
-  auto [new_motion_id, execute_motion_feedback] = executeMotion(goal->goal_joint_configuration);
+  auto [new_motion_id, execute_motion_feedback] =
+      executeMotion(goal->goal_joint_configuration, goal->goal_tolerance);
   if (execute_motion_feedback.has_value() && execute_motion_feedback->error_message.has_value()) {
     command_result.result->target_status.status = franka_msgs::msg::TargetStatus::ABORTED;
     command_result.result->error_message = execute_motion_feedback->error_message.value_or(
@@ -72,7 +101,8 @@ auto PTPMotionHandler::startNewPTPMotion(
   return command_result;
 }
 
-auto PTPMotionHandler::executeMotion(const std::vector<double>& goal_joint_configuration)
+auto PTPMotionHandler::executeMotion(const std::vector<double>& goal_joint_configuration,
+                                     double goal_tolerance)
     -> std::tuple<std::string, std::optional<franka::AsyncPositionControlHandler::TargetFeedback>> {
   if (position_control_handler_ == nullptr) {
     franka::AsyncPositionControlHandler::TargetFeedback feedback{};
@@ -104,7 +134,8 @@ auto PTPMotionHandler::executeMotion(const std::vector<double>& goal_joint_confi
 
   feedback_futures_[new_motion_id] = std::async(
       std::launch::async, [this, robot_ptr = franka_hardware_robot_,
-                           handler_ptr = position_control_handler_, target = std::move(target)]() {
+                           handler_ptr = position_control_handler_, target = std::move(target),
+                           goal_tolerance]() {
         auto command_result = handler_ptr->setJointPositionTarget(target);
 
         if (!command_result.was_successful && command_result.error_message.has_value()) {
@@ -116,10 +147,51 @@ auto PTPMotionHandler::executeMotion(const std::vector<double>& goal_joint_confi
           return feedback;
         }
 
+        auto last_rewrite_time = std::chrono::steady_clock::now();
+        auto measured_hold_start = std::chrono::steady_clock::now();
+        bool measured_hold_started = false;
+
         while (running_ && handler_ptr != nullptr) {
           std::this_thread::sleep_for(std::chrono::milliseconds(1));
 
-          auto target_feedback = handler_ptr->getTargetFeedback(robot_ptr->getCurrentState());
+          auto robot_state = robot_ptr->getCurrentState();
+          auto target_feedback = handler_ptr->getTargetFeedback(robot_state);
+          if (target_feedback.status == franka::TargetStatus::kTargetReached) {
+            const auto position_error = measuredPositionError(robot_state, target);
+            const auto velocity = measuredVelocityNorm(robot_state);
+            const auto measured_reached =
+                position_error < goal_tolerance &&
+                velocity < kMeasuredTargetReachedVelocityThreshold;
+            if (!measured_reached) {
+              const auto now = std::chrono::steady_clock::now();
+              if (!measured_hold_started) {
+                measured_hold_start = now;
+                measured_hold_started = true;
+              }
+              if (now - measured_hold_start > kMeasuredHoldTimeout) {
+                handler_ptr->stopControl();
+                franka::AsyncPositionControlHandler::TargetFeedback feedback{};
+                feedback.status = franka::TargetStatus::kAborted;
+                feedback.error_message =
+                    "PTP measured target hold timed out before reaching tolerance.";
+                return feedback;
+              }
+              if (now - last_rewrite_time >= kMeasuredHoldRewritePeriod) {
+                auto rewrite_result = handler_ptr->setJointPositionTarget(target);
+                last_rewrite_time = now;
+                if (!rewrite_result.was_successful && rewrite_result.error_message.has_value()) {
+                  handler_ptr->stopControl();
+                  franka::AsyncPositionControlHandler::TargetFeedback feedback{};
+                  feedback.status = franka::TargetStatus::kAborted;
+                  feedback.error_message = rewrite_result.error_message;
+                  return feedback;
+                }
+              }
+              target_feedback.status = franka::TargetStatus::kExecuting;
+            }
+          } else {
+            measured_hold_started = false;
+          }
 
           {
             std::lock_guard<std::mutex> lock(control_mutex_);

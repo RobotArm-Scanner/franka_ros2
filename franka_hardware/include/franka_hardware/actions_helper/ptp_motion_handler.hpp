@@ -86,7 +86,7 @@ class PTPMotionHandler {
    * @param goal_joint_configuration the target joint configuration for the motion
    * @return tuple containing the motion ID and optional TargetFeedback
    */
-  auto executeMotion(const std::vector<double>& goal_joint_configuration)
+  auto executeMotion(const std::vector<double>& goal_joint_configuration, double goal_tolerance)
       -> std::tuple<std::string,
                     std::optional<franka::AsyncPositionControlHandler::TargetFeedback>>;
 };
